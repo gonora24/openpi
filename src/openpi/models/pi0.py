@@ -73,11 +73,21 @@ class Pi0Config(_model.BaseModelConfig):
     # Set the model specific defaults.
     action_dim: int = 32
     action_horizon: int = 50
-    max_token_len: int = 48
+    max_token_len: int | None = None
+    pi05: bool = False
+    discrete_state_input: bool | None = None
+
+    def __post_init__(self):
+        if self.max_token_len is None:
+            object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
+        if self.discrete_state_input is None:
+            object.__setattr__(self, "discrete_state_input", self.pi05)
 
     @property
     @override
     def model_type(self) -> _model.ModelType:
+        if self.pi05:
+            return _model.ModelType.PI05
         return _model.ModelType.PI0
 
     @override
