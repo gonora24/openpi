@@ -8,6 +8,7 @@ import flax.traverse_util
 import jax
 import jax.numpy as jnp
 import numpy as np
+import torch
 from openpi_client import base_policy as _base_policy
 from typing_extensions import override
 
@@ -22,73 +23,113 @@ BasePolicy: TypeAlias = _base_policy.BasePolicy
 class Policy(BasePolicy):
     def __init__(
         self,
-        model: _model.BaseModel,
+        model: Any,
         *,
         rng: at.KeyArrayLike | None = None,
         transforms: Sequence[_transforms.DataTransformFn] = (),
         output_transforms: Sequence[_transforms.DataTransformFn] = (),
         sample_kwargs: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
+        pytorch_device: str = "cpu",
+        is_pytorch: bool = False,
     ):
-        self._sample_actions = nnx_utils.module_jit(model.sample_actions)
         self._input_transform = _transforms.compose(transforms)
         self._output_transform = _transforms.compose(output_transforms)
-        self._rng = rng or jax.random.key(0)
         self._sample_kwargs = sample_kwargs or {}
         self._metadata = metadata or {}
-        self.action_dim = model.action_dim
-        self.action_horizon = model.action_horizon
-        self._get_prefix_rep = nnx_utils.module_jit(model.get_prefix_rep)
+        self._is_pytorch_model = is_pytorch
+        self._pytorch_device = pytorch_device
+
+        if self._is_pytorch_model:
+            self._model = model.to(pytorch_device)
+            self._model.eval()
+            self._sample_actions = model.sample_actions
+            self.action_dim = model.action_dim
+            self.action_horizon = model.action_horizon
+        else:
+            self._model = model
+            self._sample_actions = nnx_utils.module_jit(model.sample_actions)
+            self._rng = rng or jax.random.key(0)
+            self.action_dim = model.action_dim
+            self.action_horizon = model.action_horizon
+            self._get_prefix_rep = nnx_utils.module_jit(model.get_prefix_rep)
 
     @override
     def infer(self, obs: dict, noise: jnp.ndarray | None = None) -> dict:  # type: ignore[misc]
-        # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
-        # Make a batch and convert to jax.Array.
-        if inputs["state"].ndim > 1:
-            batch_size = inputs["state"].shape[0]
-            def _add_batch_dim(x):
-                return jnp.broadcast_to(
-                    x[jnp.newaxis, ...],
-                    (batch_size,) + x.shape
-                )
-                
-            inputs = jax.tree.map(lambda x: jnp.asarray(x), inputs)
-            for key in inputs:
-                if key not in ["image", "state"]:
-                    inputs[key] = jax.tree.map(lambda x: _add_batch_dim(x), inputs[key])
-        else:
-            batch_size = 1
-            inputs = jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], inputs)
-        # self._rng, sample_rng = jax.random.split(self._rng)
-        if noise is None:
-            self._rng, sample_rng = jax.random.split(self._rng)
-            noise = jax.random.normal(sample_rng, (batch_size, self.action_horizon, self.action_dim))
+
+        if not self._is_pytorch_model:
+            if inputs["state"].ndim > 1:
+                batch_size = inputs["state"].shape[0]
+
+                def _add_batch_dim(x):
+                    return jnp.broadcast_to(x[jnp.newaxis, ...], (batch_size,) + x.shape)
+
+                inputs = jax.tree.map(lambda x: jnp.asarray(x), inputs)
+                for key in inputs:
+                    if key not in ["image", "state"]:
+                        inputs[key] = jax.tree.map(lambda x: _add_batch_dim(x), inputs[key])
+            else:
+                batch_size = 1
+                inputs = jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], inputs)
+
+            if noise is None:
+                self._rng, sample_rng = jax.random.split(self._rng)
+                noise = jax.random.normal(sample_rng, (batch_size, self.action_horizon, self.action_dim))
+            outputs = {
+                "state": inputs["state"],
+                "actions": self._sample_actions(
+                    _model.Observation.from_dict(inputs), noise=noise, **self._sample_kwargs
+                ),
+            }
+            if batch_size == 1:
+                outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
+            return self._output_transform(outputs)
+
+        # PyTorch path (RLinf-style safetensors checkpoints)
+        def _numpy_to_torch_batch(x):
+            arr = np.asarray(x)
+            if not arr.flags.writeable:
+                arr = arr.copy()
+            return torch.from_numpy(arr).to(self._pytorch_device)[None, ...]
+
+        inputs = jax.tree.map(_numpy_to_torch_batch, inputs)
+        sample_kwargs = dict(self._sample_kwargs)
+        if noise is not None:
+            # Copy: JAX arrays are often read-only; torch.from_numpy rejects non-writable buffers.
+            noise_t = torch.from_numpy(np.asarray(noise, dtype=np.float32).copy()).to(self._pytorch_device)
+            if noise_t.ndim == 2:
+                noise_t = noise_t[None, ...]
+            sample_kwargs["noise"] = noise_t
+
+        # ``Observation`` is jaxtyped for JAX ``Array``; PyTorch Pi0 expects ``torch.Tensor`` leaves instead.
+        with at.disable_typechecking():
+            observation = _model.Observation.from_dict(inputs)
         outputs = {
             "state": inputs["state"],
-            "actions": self._sample_actions(_model.Observation.from_dict(inputs), noise=noise, **self._sample_kwargs),
+            "actions": self._sample_actions(self._pytorch_device, observation, **sample_kwargs),
         }
-
-        # Unbatch and convert to np.ndarray.
-        if batch_size == 1:
-            outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
-    
+        outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
         return self._output_transform(outputs)
-    
+
     @override
     def get_prefix_rep(self, obs: dict):
+        if self._is_pytorch_model:
+            raise NotImplementedError(
+                "get_prefix_rep is only implemented for JAX Pi0. Use an Orbax checkpoint "
+                "(e.g. s3://openpi-assets/checkpoints/pi0_libero) if you need prefix representations."
+            )
+
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
         inputs = jax.tree.map(lambda x: jnp.asarray(x), inputs)
-        # add batch dim and broadcast for keys that are not "images" and "state"
         if inputs["state"].ndim > 1:
             batch_size = inputs["state"].shape[0]
+
             def _add_batch_dim(x):
-                return jnp.broadcast_to(
-                    x[jnp.newaxis, ...],
-                    (batch_size,) + x.shape
-                )
+                return jnp.broadcast_to(x[jnp.newaxis, ...], (batch_size,) + x.shape)
+
             for key in inputs:
                 if key not in ["image", "state"]:
                     inputs[key] = jax.tree.map(lambda x: _add_batch_dim(x), inputs[key])

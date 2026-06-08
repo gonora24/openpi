@@ -109,8 +109,15 @@ class Observation(Generic[ArrayT]):
             raise ValueError("tokenized_prompt and tokenized_prompt_mask must be provided together.")
         # If images are uint8, convert them to [-1, 1] float32.
         for key in data["image"]:
-            if data["image"][key].dtype == np.uint8:
-                data["image"][key] = data["image"][key].astype(np.float32) / 255.0 * 2.0 - 1.0
+            img = data["image"][key]
+            # Handle torch tensors without importing torch at module level.
+            _torch_type = type(img).__module__.split(".")[0]
+            if _torch_type == "torch":
+                import torch as _torch  # noqa: PLC0415
+                if img.dtype == _torch.uint8:
+                    data["image"][key] = img.to(dtype=_torch.float32) / 255.0 * 2.0 - 1.0
+            elif img.dtype == np.uint8:
+                data["image"][key] = img.astype(np.float32) / 255.0 * 2.0 - 1.0
         return cls(
             images=data["image"],
             image_masks=data["image_mask"],
