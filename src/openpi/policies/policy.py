@@ -20,6 +20,25 @@ from openpi.shared import nnx_utils
 BasePolicy: TypeAlias = _base_policy.BasePolicy
 
 
+def _detach_past_key_values(past_key_values: Any) -> Any:
+    """Detach tensors inside a HF Cache / nested KV structure."""
+    if past_key_values is None:
+        return None
+    if torch.is_tensor(past_key_values):
+        return past_key_values.detach()
+    # transformers DynamicCache / StaticCache
+    if hasattr(past_key_values, "key_cache") and hasattr(past_key_values, "value_cache"):
+        for i in range(len(past_key_values.key_cache)):
+            if past_key_values.key_cache[i] is not None:
+                past_key_values.key_cache[i] = past_key_values.key_cache[i].detach()
+            if past_key_values.value_cache[i] is not None:
+                past_key_values.value_cache[i] = past_key_values.value_cache[i].detach()
+        return past_key_values
+    if isinstance(past_key_values, (list, tuple)):
+        return type(past_key_values)(_detach_past_key_values(x) for x in past_key_values)
+    return past_key_values
+
+
 class Policy(BasePolicy):
     def __init__(
         self,
@@ -112,6 +131,52 @@ class Policy(BasePolicy):
         }
         outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
         return self._output_transform(outputs)
+
+    def encode_obs_for_grad(self, obs: dict) -> dict[str, Any]:
+        """Transform obs and build a detached prefix KV cache for jacrev.
+
+        PyTorch-only. Runs input transforms + ``prepare_prefix`` under
+        ``torch.no_grad()`` so the Jacobian path only differentiates w.r.t. noise.
+
+        Returns:
+            dict with keys ``state``, ``prefix_pad_masks``, ``past_key_values``,
+            ``device``, ``num_steps``.
+        """
+        if not self._is_pytorch_model:
+            raise NotImplementedError(
+                "encode_obs_for_grad is only implemented for PyTorch OpenPI policies "
+                "(HF safetensors checkpoints such as rlinf_hf_pi05)."
+            )
+
+        inputs = jax.tree.map(lambda x: x, obs)
+        inputs = self._input_transform(inputs)
+
+        def _numpy_to_torch_batch(x):
+            arr = np.asarray(x)
+            if not arr.flags.writeable:
+                arr = arr.copy()
+            return torch.from_numpy(arr).to(self._pytorch_device)[None, ...]
+
+        inputs = jax.tree.map(_numpy_to_torch_batch, inputs)
+        with at.disable_typechecking():
+            observation = _model.Observation.from_dict(inputs)
+
+        with torch.no_grad():
+            state, prefix_pad_masks, past_key_values = self._model.prepare_prefix(
+                observation, self._pytorch_device
+            )
+            state = state.detach()
+            prefix_pad_masks = prefix_pad_masks.detach()
+            past_key_values = _detach_past_key_values(past_key_values)
+
+        num_steps = int(self._sample_kwargs.get("num_steps", 10))
+        return {
+            "state": state,
+            "prefix_pad_masks": prefix_pad_masks,
+            "past_key_values": past_key_values,
+            "device": self._pytorch_device,
+            "num_steps": num_steps,
+        }
 
     @override
     def get_prefix_rep(self, obs: dict):

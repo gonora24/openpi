@@ -367,21 +367,22 @@ class PI0Pytorch(nn.Module):
 
         return F.mse_loss(u_t, v_t, reduction="none")
 
-    @torch.no_grad()
-    def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:
-        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
-        bsize = observation.state.shape[0]
-        if noise is None:
-            actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
-            noise = self.sample_noise(actions_shape, device)
+    def prepare_prefix(self, observation, device):
+        """Embed images/language and build the prefix KV cache (no denoise).
 
-        images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=False)
+        Returns:
+            state, prefix_pad_masks, past_key_values
+        """
+        images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(
+            observation, train=False
+        )
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+            images, img_masks, lang_tokens, lang_masks
+        )
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
-        # Compute image and language key value cache
         prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
         self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
 
@@ -392,26 +393,70 @@ class PI0Pytorch(nn.Module):
             inputs_embeds=[prefix_embs, None],
             use_cache=True,
         )
+        return state, prefix_pad_masks, past_key_values
 
-        dt = -1.0 / num_steps
-        dt = torch.tensor(dt, dtype=torch.float32, device=device)
+    def sample_actions_from_prefix(
+        self,
+        state,
+        prefix_pad_masks,
+        past_key_values,
+        noise,
+        num_steps: int = 10,
+        *,
+        use_checkpoint: bool = False,
+    ) -> Tensor:
+        """Euler denoise from a precomputed prefix cache (grad-enabled).
+
+        Same linear schedule as ``sample_actions``, but does not rebuild the
+        prefix KV cache and is not wrapped in ``@torch.no_grad()`` so callers
+        can differentiate w.r.t. ``noise``.
+
+        Args:
+            use_checkpoint: if True, wrap each ``denoise_step`` in
+                ``torch.utils.checkpoint`` so reverse-mode AD does not keep
+                all 10 transformer activation sets in memory.
+        """
+        from torch.utils.checkpoint import checkpoint
+
+        device = noise.device
+        bsize = noise.shape[0]
+        dt = torch.tensor(-1.0 / max(1, int(num_steps)), dtype=torch.float32, device=device)
 
         x_t = noise
         time = torch.tensor(1.0, dtype=torch.float32, device=device)
-        while time >= -dt / 2:
+        # Fixed iteration count (equivalent to while time >= -dt/2 for this schedule).
+        for _ in range(max(1, int(num_steps))):
             expanded_time = time.expand(bsize)
-            v_t = self.denoise_step(
-                state,
-                prefix_pad_masks,
-                past_key_values,
-                x_t,
-                expanded_time,
-            )
+            if use_checkpoint:
+                # Close over non-tensor KV cache; checkpoint only tensor args.
+                def _step(x, t, _state=state, _masks=prefix_pad_masks, _kv=past_key_values):
+                    return self.denoise_step(_state, _masks, _kv, x, t)
 
-            # Euler step - use new tensor assignment instead of in-place operation
+                v_t = checkpoint(_step, x_t, expanded_time, use_reentrant=False)
+            else:
+                v_t = self.denoise_step(
+                    state,
+                    prefix_pad_masks,
+                    past_key_values,
+                    x_t,
+                    expanded_time,
+                )
             x_t = x_t + dt * v_t
-            time += dt
+            time = time + dt
         return x_t
+
+    @torch.no_grad()
+    def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:
+        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
+        bsize = observation.state.shape[0]
+        if noise is None:
+            actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
+            noise = self.sample_noise(actions_shape, device)
+
+        state, prefix_pad_masks, past_key_values = self.prepare_prefix(observation, device)
+        return self.sample_actions_from_prefix(
+            state, prefix_pad_masks, past_key_values, noise, num_steps=num_steps
+        )
 
     def denoise_step(
         self,
